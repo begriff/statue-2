@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"text/template"
 
 	"github.com/bufbuild/protocompile"
 	"github.com/bufbuild/protocompile/reporter"
@@ -635,10 +639,20 @@ func main() {
 	packageName := flag.String("package", "", "Package name for output (defaults to input package)")
 	serve := flag.Bool("serve", false, "Run as gRPC server")
 	port := flag.String("port", "50051", "Port for gRPC server (default: 50051)")
+	
+	// New flags for server generation
+	genService := flag.Bool("gen-service", false, "Generate a converter service definition in output proto")
+	serviceName := flag.String("service-name", "", "Custom service name (defaults to <MessageName>ConverterService)")
+	genServer := flag.String("gen-server", "", "Generate Go server code to this file (requires -gen-service)")
+	serverPackage := flag.String("server-package", "main", "Go package name for generated server code")
+	serveConverter := flag.Bool("serve-converter", false, "Run the generated converter service dynamically")
+	buildServer := flag.Bool("build", false, "Automatically build the generated server (requires -gen-server)")
+	runServerFlag := flag.Bool("run", false, "Build and run the generated server (requires -gen-server)")
+	serverPort := flag.String("server-port", "50052", "Port for the generated server (with -run)")
 
 	flag.Parse()
 
-	// If -serve flag is set, run as gRPC server
+	// If -serve flag is set, run as gRPC server (ProtoProjectService)
 	if *serve {
 		if err := runServer(*port); err != nil {
 			fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
@@ -647,14 +661,51 @@ func main() {
 		return
 	}
 
+	// If -serve-converter flag is set, run a dynamic converter server
+	if *serveConverter {
+		if *inputFile == "" {
+			fmt.Fprintln(os.Stderr, "Error: -input is required with -serve-converter")
+			os.Exit(1)
+		}
+		runDynamicConverterServer(*inputFile, *port)
+		return
+	}
+
 	if *inputFile == "" || *outputFile == "" || *messageName == "" || *fieldsStr == "" {
 		fmt.Fprintf(os.Stderr, "Usage: %s -input <input.proto> -output <output.proto> -message <MessageName> -fields <field1,field2,...>\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "\nOr run as gRPC server:\n")
-		fmt.Fprintf(os.Stderr, "  %s -serve [-port 50051]\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "\nExample:\n")
-		fmt.Fprintf(os.Stderr, "  %s -input person.proto -output projected.proto -message Person -fields 'id,address.street,address.city'\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "\nOptions:\n")
+		fmt.Fprintf(os.Stderr, "  -gen-service         Include a converter service in the output proto\n")
+		fmt.Fprintf(os.Stderr, "  -service-name NAME   Custom name for the converter service\n")
+		fmt.Fprintf(os.Stderr, "  -gen-server FILE     Generate Go server code to FILE (requires -gen-service)\n")
+		fmt.Fprintf(os.Stderr, "  -server-package PKG  Go package name for generated server (default: main)\n")
+		fmt.Fprintf(os.Stderr, "  -build               Automatically compile the generated server\n")
+		fmt.Fprintf(os.Stderr, "  -run                 Build and run the generated server\n")
+		fmt.Fprintf(os.Stderr, "  -server-port PORT    Port for the generated server (default: 50052)\n")
+		fmt.Fprintf(os.Stderr, "\nServer modes:\n")
+		fmt.Fprintf(os.Stderr, "  %s -serve [-port 50051]              Run ProtoProjectService\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s -serve-converter -input FILE      Run converter service from proto file\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "\nExamples:\n")
+		fmt.Fprintf(os.Stderr, "  %s -input person.proto -output projected.proto -message Person -fields 'id,address.street' -gen-service\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s -input person.proto -output projected.proto -message Person -fields 'id,name' -gen-service -gen-server server.go\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s -input person.proto -output out.proto -message Person -fields 'id,name' -gen-service -gen-server server.go -build\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s -input person.proto -output out.proto -message Person -fields 'id,name' -gen-service -gen-server server.go -run\n", os.Args[0])
 		os.Exit(1)
 	}
+	
+	// Validate gen-server requires gen-service
+	if *genServer != "" && !*genService {
+		fmt.Fprintln(os.Stderr, "Error: -gen-server requires -gen-service")
+		os.Exit(1)
+	}
+	
+	// Validate -build and -run require -gen-server
+	if (*buildServer || *runServerFlag) && *genServer == "" {
+		fmt.Fprintln(os.Stderr, "Error: -build and -run require -gen-server")
+		os.Exit(1)
+	}
+
+	_ = serviceName // used below
+	_ = serverPort  // used below
 
 	// Parse the input .proto file
 	fd, err := parseProtoFile(*inputFile)
@@ -701,14 +752,53 @@ func main() {
 		outPackage = string(fd.Package())
 	}
 
+	// Build the list of messages to include
+	var messages []*descriptorpb.DescriptorProto
+	if *genService {
+		// Include original message and all its nested type dependencies
+		messages = collectMessagesForService(fd, *messageName)
+		messages = append(messages, projResult.Descriptor)
+	} else {
+		messages = []*descriptorpb.DescriptorProto{projResult.Descriptor}
+	}
+
 	// Create output FileDescriptorProto
 	outputFileDesc := &descriptorpb.FileDescriptorProto{
 		Name:        proto.String(filepath.Base(*outputFile)),
 		Syntax:      proto.String(fd.Syntax().String()),
-		MessageType: []*descriptorpb.DescriptorProto{projResult.Descriptor},
+		MessageType: messages,
 	}
 	if outPackage != "" {
 		outputFileDesc.Package = proto.String(outPackage)
+	}
+
+	// Add service definition if requested
+	if *genService {
+		svcName := *serviceName
+		if svcName == "" {
+			svcName = *messageName + "ConverterService"
+		}
+
+		// Build fully qualified type names
+		inputTypeName := *messageName
+		outputTypeName := projResult.Descriptor.GetName()
+		if outPackage != "" {
+			inputTypeName = "." + outPackage + "." + *messageName
+			outputTypeName = "." + outPackage + "." + projResult.Descriptor.GetName()
+		}
+
+		outputFileDesc.Service = []*descriptorpb.ServiceDescriptorProto{
+			{
+				Name: proto.String(svcName),
+				Method: []*descriptorpb.MethodDescriptorProto{
+					{
+						Name:       proto.String("Convert"),
+						InputType:  proto.String(inputTypeName),
+						OutputType: proto.String(outputTypeName),
+					},
+				},
+			},
+		}
 	}
 
 	// Convert to rich descriptor
@@ -746,4 +836,419 @@ func main() {
 			fm.ProjectedFieldName, fm.ProjectedFieldNumber,
 			fm.SourcePath, fm.SourceFieldNumbers)
 	}
+
+	// Generate Go server code if requested
+	if *genServer != "" {
+		// Build the projection mapping
+		mapping := &pb.ProjectionMapping{
+			SourceMessageName:    *messageName,
+			ProjectedMessageName: projResult.Descriptor.GetName(),
+		}
+		for _, fm := range projResult.FieldMappings {
+			mapping.FieldMappings = append(mapping.FieldMappings, &pb.FieldMapping{
+				ProjectedFieldName:   fm.ProjectedFieldName,
+				ProjectedFieldNumber: fm.ProjectedFieldNumber,
+				SourcePath:           fm.SourcePath,
+				SourceFieldNumbers:   fm.SourceFieldNumbers,
+			})
+		}
+
+		// Generate server code using the generator package
+		serverCode, err := generateServerCode(protoContent, mapping, *serverPackage, *outputFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to generate server code: %v\n", err)
+			os.Exit(1)
+		}
+
+		if err := os.WriteFile(*genServer, []byte(serverCode), 0644); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to write server code: %v\n", err)
+			os.Exit(1)
+		}
+
+		fmt.Printf("\nGenerated server code written to: %s\n", *genServer)
+
+		// Build the generated server if requested
+		if *buildServer || *runServerFlag {
+			binaryPath, err := buildGeneratedServer(*genServer)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Failed to build server: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Printf("Built server binary: %s\n", binaryPath)
+
+			// Run the server if requested
+			if *runServerFlag {
+				fmt.Printf("\nStarting server on port %s...\n", *serverPort)
+				if err := runGeneratedServer(binaryPath, *serverPort); err != nil {
+					fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
+					os.Exit(1)
+				}
+			}
+		}
+	}
+}
+
+// buildGeneratedServer compiles the generated server Go file into a binary
+// Uses `go build` via os/exec, automatically finding the module root
+func buildGeneratedServer(serverGoFile string) (string, error) {
+	// Get absolute path for the Go file
+	absGoFile, err := filepath.Abs(serverGoFile)
+	if err != nil {
+		return "", fmt.Errorf("failed to get absolute path: %w", err)
+	}
+
+	// Find the module root (directory containing go.mod)
+	moduleRoot, err := findModuleRoot(filepath.Dir(absGoFile))
+	if err != nil {
+		return "", fmt.Errorf("failed to find module root: %w", err)
+	}
+
+	// Calculate output binary path (same directory as .go file, without .go extension)
+	binaryPath := strings.TrimSuffix(absGoFile, ".go")
+	
+	// Build command: go build -o <binary> <source.go>
+	// Run from module root so go.mod is found
+	cmd := exec.Command("go", "build", "-o", binaryPath, absGoFile)
+	cmd.Dir = moduleRoot
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	fmt.Printf("Building server: go build -o %s %s\n", binaryPath, absGoFile)
+	fmt.Printf("  (from module root: %s)\n", moduleRoot)
+
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("go build failed: %w", err)
+	}
+
+	return binaryPath, nil
+}
+
+// findModuleRoot walks up the directory tree to find go.mod
+func findModuleRoot(startDir string) (string, error) {
+	dir := startDir
+	for {
+		goModPath := filepath.Join(dir, "go.mod")
+		if _, err := os.Stat(goModPath); err == nil {
+			return dir, nil
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			// Reached filesystem root
+			return "", fmt.Errorf("go.mod not found in any parent directory of %s", startDir)
+		}
+		dir = parent
+	}
+}
+
+// runGeneratedServer executes the compiled server binary
+func runGeneratedServer(binaryPath string, port string) error {
+	// Set the port via environment variable (the generated server reads PORT env var)
+	cmd := exec.Command(binaryPath)
+	cmd.Env = append(os.Environ(), "PORT="+port)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	// Handle Ctrl+C gracefully
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start server: %w", err)
+	}
+
+	fmt.Printf("Server PID: %d\n", cmd.Process.Pid)
+	fmt.Println("Press Ctrl+C to stop the server")
+
+	// Wait for either the process to exit or a signal
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case <-sigChan:
+		fmt.Println("\nShutting down server...")
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			cmd.Process.Kill()
+		}
+		return nil
+	case err := <-done:
+		return err
+	}
+}
+
+// runDynamicConverterServer runs a converter service from a proto file with service definition
+func runDynamicConverterServer(protoFile string, port string) {
+	content, err := os.ReadFile(protoFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to read proto file: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Try to infer the mapping from the proto - this is a simplified version
+	// In production, you'd want to load this from a stored mapping file
+	fmt.Printf("Loading converter service from %s...\n", protoFile)
+	fmt.Printf("Note: Field mappings need to be provided separately for full functionality.\n")
+	fmt.Printf("Use -gen-server to generate a proper server implementation.\n")
+	fmt.Printf("\nProto content:\n%s\n", string(content))
+}
+
+// generateServerCode generates Go server implementation code
+func generateServerCode(protoContent string, mapping *pb.ProjectionMapping, packageName string, protoFileName string) (string, error) {
+	// Template uses <<>> delimiters to avoid conflict with Go's {} braces
+	tmpl := `// Code generated by statue2. DO NOT EDIT.
+package <<.PackageName>>
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+
+	"github.com/bufbuild/protocompile"
+	"github.com/bufbuild/protocompile/reporter"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/dynamicpb"
+)
+
+// ProtoSchema contains the service definition
+const ProtoSchema = <<.ProtoContentQuoted>>
+
+// converterServiceServer is the service interface for gRPC registration
+type converterServiceServer interface{}
+
+// ConverterServer implements the converter gRPC service
+type ConverterServer struct {
+	inputMsgDesc  protoreflect.MessageDescriptor
+	outputMsgDesc protoreflect.MessageDescriptor
+}
+
+// FieldMapping describes a field mapping
+type FieldMapping struct {
+	ProjectedFieldNumber int32
+	SourceFieldNumbers   []int32
+}
+
+// Field mappings from source to projected message
+var fieldMappings = []FieldMapping{
+<<range .Mappings>>	{ProjectedFieldNumber: <<.ProjectedFieldNumber>>, SourceFieldNumbers: []int32{<<range $i, $n := .SourceFieldNumbers>><<if $i>>, <<end>><<$n>><<end>>}},
+<<end>>}
+
+// NewConverterServer creates a new converter server
+func NewConverterServer() (*ConverterServer, error) {
+	inputDesc, outputDesc, err := parseSchema(ProtoSchema, "<<.InputMessage>>", "<<.OutputMessage>>")
+	if err != nil {
+		return nil, err
+	}
+	return &ConverterServer{
+		inputMsgDesc:  inputDesc,
+		outputMsgDesc: outputDesc,
+	}, nil
+}
+
+// Convert converts the input message to the projected output
+func (s *ConverterServer) Convert(ctx context.Context, req proto.Message) (proto.Message, error) {
+	outputMsg := dynamicpb.NewMessage(s.outputMsgDesc)
+	srcReflect := req.ProtoReflect()
+
+	for _, fm := range fieldMappings {
+		value, err := extractValue(srcReflect, fm.SourceFieldNumbers)
+		if err != nil {
+			continue
+		}
+		fd := s.outputMsgDesc.Fields().ByNumber(protoreflect.FieldNumber(fm.ProjectedFieldNumber))
+		if fd != nil && value.IsValid() {
+			outputMsg.Set(fd, value)
+		}
+	}
+	return outputMsg, nil
+}
+
+func extractValue(msg protoreflect.Message, fieldNumbers []int32) (protoreflect.Value, error) {
+	current := msg
+	for i, fieldNum := range fieldNumbers {
+		fd := current.Descriptor().Fields().ByNumber(protoreflect.FieldNumber(fieldNum))
+		if fd == nil {
+			return protoreflect.Value{}, fmt.Errorf("field %d not found", fieldNum)
+		}
+		if i < len(fieldNumbers)-1 {
+			if fd.Kind() != protoreflect.MessageKind {
+				return protoreflect.Value{}, fmt.Errorf("field %d is not a message", fieldNum)
+			}
+			current = current.Get(fd).Message()
+		} else {
+			return current.Get(fd), nil
+		}
+	}
+	return protoreflect.Value{}, fmt.Errorf("empty path")
+}
+
+func parseSchema(content, inputName, outputName string) (protoreflect.MessageDescriptor, protoreflect.MessageDescriptor, error) {
+	resolver := &protocompile.SourceResolver{
+		Accessor: protocompile.SourceAccessorFromMap(map[string]string{"service.proto": content}),
+	}
+	compiler := protocompile.Compiler{
+		Resolver: resolver,
+		Reporter: reporter.NewReporter(func(err reporter.ErrorWithPos) error { return err }, nil),
+	}
+	files, err := compiler.Compile(context.Background(), "service.proto")
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(files) == 0 {
+		return nil, nil, fmt.Errorf("no files compiled")
+	}
+	fd := files[0]
+	inputDesc := fd.Messages().ByName(protoreflect.Name(inputName))
+	outputDesc := fd.Messages().ByName(protoreflect.Name(outputName))
+	if inputDesc == nil || outputDesc == nil {
+		return nil, nil, fmt.Errorf("messages not found")
+	}
+	return inputDesc, outputDesc, nil
+}
+
+func (s *ConverterServer) handleConvert(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	inputMsg := dynamicpb.NewMessage(s.inputMsgDesc)
+	if err := dec(inputMsg); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "failed to decode: %v", err)
+	}
+	if interceptor == nil {
+		return s.Convert(ctx, inputMsg)
+	}
+	info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/<<.FullServiceName>>/Convert"}
+	return interceptor(ctx, inputMsg, info, func(ctx context.Context, req interface{}) (interface{}, error) {
+		return s.Convert(ctx, req.(proto.Message))
+	})
+}
+
+// RunServer starts the gRPC server
+func (s *ConverterServer) RunServer(port string) error {
+	lis, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		return fmt.Errorf("failed to listen: %w", err)
+	}
+	grpcServer := grpc.NewServer()
+	serviceDesc := &grpc.ServiceDesc{
+		ServiceName: "<<.FullServiceName>>",
+		HandlerType: (*converterServiceServer)(nil),
+		Methods:     []grpc.MethodDesc{{MethodName: "Convert", Handler: s.handleConvert}},
+		Streams:     []grpc.StreamDesc{},
+		Metadata:    "<<.ProtoFileName>>",
+	}
+	grpcServer.RegisterService(serviceDesc, s)
+	reflection.Register(grpcServer)
+	fmt.Printf("Converter server listening on port %s\n", port)
+	return grpcServer.Serve(lis)
+}
+
+// Main function to run the server standalone
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "50052"
+	}
+	
+	server, err := NewConverterServer()
+	if err != nil {
+		fmt.Printf("Failed to create server: %v\n", err)
+		return
+	}
+	if err := server.RunServer(port); err != nil {
+		fmt.Printf("Server error: %v\n", err)
+	}
+}
+`
+
+	// Extract service info from proto content
+	serviceInfo, err := extractServiceInfoFromProto(protoContent)
+	if err != nil {
+		return "", fmt.Errorf("failed to extract service info: %w", err)
+	}
+
+	// Quote the proto content for embedding as a raw string literal
+	quotedProto := "`" + strings.ReplaceAll(protoContent, "`", "` + \"`\" + `") + "`"
+
+	// Prepare template data
+	data := struct {
+		PackageName        string
+		ProtoContentQuoted string
+		ProtoFileName      string
+		InputMessage       string
+		OutputMessage      string
+		FullServiceName    string
+		Mappings           []*pb.FieldMapping
+	}{
+		PackageName:        packageName,
+		ProtoContentQuoted: quotedProto,
+		ProtoFileName:      protoFileName,
+		InputMessage:       mapping.SourceMessageName,
+		OutputMessage:      mapping.ProjectedMessageName,
+		FullServiceName:    serviceInfo.FullServiceName,
+		Mappings:           mapping.FieldMappings,
+	}
+
+	// Use text/template with custom delimiters to avoid conflict with Go braces
+	t, err := template.New("server").Delims("<<", ">>").Parse(tmpl)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse template: %w", err)
+	}
+
+	var buf strings.Builder
+	if err := t.Execute(&buf, data); err != nil {
+		return "", fmt.Errorf("failed to execute template: %w", err)
+	}
+
+	return buf.String(), nil
+}
+
+// ServiceInfo holds extracted service information
+type ServiceInfo struct {
+	ServiceName     string
+	FullServiceName string
+}
+
+// extractServiceInfoFromProto extracts service information from proto content
+func extractServiceInfoFromProto(protoContent string) (*ServiceInfo, error) {
+	resolver := &protocompile.SourceResolver{
+		Accessor: protocompile.SourceAccessorFromMap(map[string]string{
+			"service.proto": protoContent,
+		}),
+	}
+
+	compiler := protocompile.Compiler{
+		Resolver: resolver,
+		Reporter: reporter.NewReporter(
+			func(err reporter.ErrorWithPos) error {
+				return err
+			},
+			nil,
+		),
+	}
+
+	files, err := compiler.Compile(context.Background(), "service.proto")
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile proto: %w", err)
+	}
+
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no files compiled")
+	}
+
+	fd := files[0]
+
+	if fd.Services().Len() == 0 {
+		return nil, fmt.Errorf("no service found in proto")
+	}
+
+	svc := fd.Services().Get(0)
+	return &ServiceInfo{
+		ServiceName:     string(svc.Name()),
+		FullServiceName: string(svc.FullName()),
+	}, nil
 }
