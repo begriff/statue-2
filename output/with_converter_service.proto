@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package example;
+
+message Person {
+  int64 id = 1;
+
+  string name = 2;
+
+  string email = 3;
+
+  Address address = 4;
+
+  repeated string tags = 5;
+}
+
+message Address {
+  string street = 1;
+
+  string city = 2;
+
+  string zip = 3;
+
+  string country = 4;
+}
+
+message PersonProjected {
+  int64 id = 1;
+
+  string address_street = 2;
+
+  string address_city = 3;
+}
+
+service PersonConverterService {
+  rpc Convert ( Person ) returns ( PersonProjected );
+}

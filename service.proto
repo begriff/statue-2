@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package protoproject;
+
+option go_package = "statue2/pb";
+
+// Request to project a protobuf message
+message ProjectRequest {
+  // The .proto file content as a string
+  string proto_content = 1;
+  // Name of the message to project
+  string message_name = 2;
+  // Fields to include (e.g., "id", "address.street")
+  repeated string fields = 3;
+  // Optional: output package name (defaults to input package)
+  string package_name = 4;
+  // Optional: output message name suffix (defaults to "Projected")
+  string output_suffix = 5;
+  // If true, generate a converter service definition
+  bool generate_service = 6;
+  // Optional: name for the converter service (defaults to "<MessageName>ConverterService")
+  string service_name = 7;
+}
+
+// Describes a single field mapping from source to projected message
+message FieldMapping {
+  // Name of the field in the projected message (e.g., "address_street")
+  string projected_field_name = 1;
+  // Field number in the projected message
+  int32 projected_field_number = 2;
+  // Path of field names to traverse in the source message (e.g., ["address", "street"])
+  repeated string source_path = 3;
+  // Corresponding field numbers along the source path (e.g., [3, 1])
+  repeated int32 source_field_numbers = 4;
+}
+
+// Describes the complete mapping from source message to projected message
+message ProjectionMapping {
+  // Name of the source message type
+  string source_message_name = 1;
+  // Name of the projected message type
+  string projected_message_name = 2;
+  // Individual field mappings
+  repeated FieldMapping field_mappings = 3;
+}
+
+// Response containing the projected proto
+message ProjectResponse {
+  // The generated .proto content (message + optional service)
+  string projected_proto = 1;
+  // The mapping representation for converting instances
+  ProjectionMapping mapping = 2;
+}
+
+// ProtoProject service for projecting protobuf message definitions
+service ProtoProjectService {
+  // Project takes a proto definition and returns a new proto with only the specified fields
+  rpc Project(ProjectRequest) returns (ProjectResponse);
+}

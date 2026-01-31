@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package example;
+
+message PersonProjected {
+  int64 id = 1;
+
+  string address_street = 2;
+
+  string address_city = 3;
+}
